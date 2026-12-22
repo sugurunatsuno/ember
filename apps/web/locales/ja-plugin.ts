@@ -33,7 +33,58 @@ const LABEL_FIELDS = new Set([
   "caption",
   "action",
   "group",
+  "name",
 ]);
+
+const UNSAFE_JSX_ATTRS = new Set([
+  "className",
+  "class",
+  "id",
+  "href",
+  "src",
+  "type",
+  "role",
+  "slot",
+  "key",
+  "htmlFor",
+  "for",
+  "autoComplete",
+  "accept",
+  "variant",
+  "size",
+  "side",
+  "align",
+  "dir",
+  "lang",
+  "rel",
+  "target",
+  "method",
+  "encType",
+  "inputMode",
+  "enterKeyHint",
+  "strokeLinecap",
+  "strokeLinejoin",
+  "fill",
+  "stroke",
+  "viewBox",
+  "xmlns",
+  "d",
+  "aria-live",
+  "aria-current",
+  "aria-haspopup",
+  "aria-autocomplete",
+  "aria-controls",
+  "aria-describedby",
+  "aria-labelledby",
+  "aria-owns",
+  "aria-activedescendant",
+  "aria-orientation",
+  "aria-sort",
+  "aria-invalid",
+]);
+
+const UNSAFE_CALL_RE =
+  /\b(querySelector|querySelectorAll|getElementById|getAttribute|setAttribute|removeAttribute|addEventListener|removeEventListener|getItem|setItem|removeItem|matchMedia|closest|matches|createElement|includes|startsWith|endsWith|split|join|replace|replaceAll|indexOf|fetch|navigate|new URL|RegExp|console\.)/;
 
 const LABEL_TS_FILES = new Set([
   "/lib/involvement.ts",
@@ -45,6 +96,7 @@ const LABEL_TS_FILES = new Set([
   "/lib/messages.ts",
   "/lib/push.ts",
   "/lib/search.ts",
+  "/lib/hang-chat.ts",
   "/lib/hang-devices.ts",
   "/lib/api.ts",
   "/lib/theme.ts",
@@ -80,6 +132,45 @@ function allowsReturnTranslation(id: string): boolean {
   return false;
 }
 
+/** Checks if a string/template inside a `.tsx` file sits in a non-UI technical position. */
+function isUnsafeTsxContext(node: ts.Node): boolean {
+  let cur: ts.Node = node;
+  while (cur.parent) {
+    const p = cur.parent;
+    if (ts.isImportDeclaration(p) || ts.isExportDeclaration(p) || ts.isLiteralTypeNode(p) || ts.isTypeNode(p)) {
+      return true;
+    }
+    if (ts.isPropertyAssignment(p) && p.name === cur) return true;
+    if (ts.isCaseClause(p) && p.expression === cur) return true;
+    if (
+      ts.isBinaryExpression(p) &&
+      (p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+        p.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken ||
+        p.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+    ) {
+      return true;
+    }
+    if (ts.isJsxAttribute(p)) {
+      const attrName = p.name.getText();
+      if (UNSAFE_JSX_ATTRS.has(attrName) || attrName.startsWith("data-")) return true;
+      if (attrName === "name") {
+        const jsxEl = p.parent?.parent;
+        if (jsxEl && (ts.isJsxOpeningElement(jsxEl) || ts.isJsxSelfClosingElement(jsxEl))) {
+          if (/^[a-z]/.test(jsxEl.tagName.getText())) return true;
+        }
+      }
+      return false;
+    }
+    if (ts.isCallExpression(p) && UNSAFE_CALL_RE.test(p.expression.getText())) {
+      return true;
+    }
+    if (ts.isElementAccessExpression(p) && p.argumentExpression === cur) return true;
+    cur = p;
+  }
+  return false;
+}
+
 function isLabelContext(node: ts.Node, allowReturn: boolean): boolean {
   const parent = node.parent;
   if (!parent) return false;
@@ -87,7 +178,7 @@ function isLabelContext(node: ts.Node, allowReturn: boolean): boolean {
     const key = parent.name.getText().replace(/^["']|["']$/g, "");
     if (LABEL_FIELDS.has(key) || /Label$|Title$|Heading$|Placeholder$/.test(key)) return true;
     const gp = parent.parent?.parent;
-    if (gp && ts.isVariableDeclaration(gp) && /_(LABELS|NAMES|TITLES|DESCRIPTIONS|TEXT|MESSAGES|CHOICES|OPTIONS)$/i.test(gp.name.getText())) {
+    if (gp && ts.isVariableDeclaration(gp) && /_(LABELS|NAMES|TITLES|DESCRIPTIONS|TEXT|MESSAGES|CHOICES|OPTIONS|NOTES)$/i.test(gp.name.getText())) {
       return true;
     }
     return false;
@@ -101,7 +192,7 @@ function isLabelContext(node: ts.Node, allowReturn: boolean): boolean {
   if (ts.isConditionalExpression(parent) && parent.condition !== node) {
     return isLabelContext(parent, allowReturn);
   }
-  if (ts.isParenthesizedExpression(parent)) {
+  if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent)) {
     return isLabelContext(parent, allowReturn);
   }
   if (ts.isReturnStatement(parent) && allowReturn) {
@@ -113,7 +204,7 @@ function isLabelContext(node: ts.Node, allowReturn: boolean): boolean {
   }
   if (ts.isVariableDeclaration(parent)) {
     const nm = parent.name.getText();
-    return /label|placeholder|title|^CONFIRM_|^EMPTY_|^DEFAULT_/i.test(nm);
+    return /label|placeholder|title|subtitle|question|facts|message|notice|^CONFIRM_|^EMPTY_|^DEFAULT_|^STALE_|^HANG_CHAT$/i.test(nm);
   }
   return false;
 }
@@ -148,6 +239,8 @@ export function transformSourceToJapanese(source: string, id: string, dict: Loca
   const sf = ts.createSourceFile(id, source, ts.ScriptTarget.Latest, true, isTsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const changes: Array<{ start: number; end: number; value: string }> = [];
 
+  const canTranslateValue = (node: ts.Node) => (isTsx ? !isUnsafeTsxContext(node) : isLabelContext(node, allowReturn));
+
   function visit(node: ts.Node) {
     if (ts.isJsxText(node)) {
       const normalized = node.text.replace(/\s+/g, " ").trim();
@@ -160,17 +253,20 @@ export function transformSourceToJapanese(source: string, id: string, dict: Loca
       return;
     }
 
-    if (ts.isTemplateExpression(node) && isLabelContext(node, allowReturn)) {
+    if (ts.isTemplateExpression(node) && canTranslateValue(node)) {
       const key = node.head.text + node.templateSpans.map((span, i) => `{${i}}${span.literal.text}`).join("");
       const pattern = dict.templates[key];
       if (pattern) {
-        const exprs = node.templateSpans.map((span) => source.slice(span.expression.getStart(sf), span.expression.getEnd()));
+        const exprs = node.templateSpans.map((span) => {
+          const rawExpr = source.slice(span.expression.getStart(sf), span.expression.getEnd());
+          return transformSourceToJapanese(rawExpr, id, dict);
+        });
         changes.push({ start: node.getStart(sf), end: node.end, value: renderTemplate(pattern, exprs) });
         return;
       }
     }
 
-    if (ts.isStringLiteral(node) && isLabelContext(node, allowReturn)) {
+    if (ts.isStringLiteral(node) && canTranslateValue(node)) {
       const translated = dict.messages[node.text];
       if (translated) {
         changes.push({ start: node.getStart(sf), end: node.end, value: JSON.stringify(translated) });
@@ -207,9 +303,19 @@ export function japaneseUi(): Plugin {
     name: "ember-japanese-ui",
     enforce: "pre",
     apply: (_, env) => env.mode !== "test" && process.env.EMBER_LOCALE !== "en",
+    configureServer(server) {
+      server.watcher.add(DICTIONARY_PATH);
+      server.watcher.on("change", (changed) => {
+        if (path.resolve(changed) !== DICTIONARY_PATH) return;
+        dict = undefined;
+        server.moduleGraph.invalidateAll();
+        server.ws.send({ type: "full-reload" });
+      });
+    },
     transformIndexHtml: (html) => html.replace('lang="en"', 'lang="ja"'),
     transform(source, id) {
       if (!isTargetFile(id)) return;
+      this.addWatchFile(DICTIONARY_PATH);
       const next = transformSourceToJapanese(source, id, getDict());
       if (next === source) return;
       return { code: next, map: null };

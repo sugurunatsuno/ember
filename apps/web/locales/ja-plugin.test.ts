@@ -6,23 +6,33 @@ import { transformSourceToJapanese } from "./ja-plugin";
 const dict = JSON.parse(readFileSync(path.resolve(import.meta.dirname, "ja.json"), "utf8"));
 
 describe("japaneseUi AST transform", () => {
-  it("translates JSX text, label attributes, and preserves non-label code", () => {
+  it("translates JSX text, label attributes, component names, and preserves non-label code", () => {
     const input = `
-      export function Demo({ name }: { name: string }) {
+      export const HANGS_EXPLAINED = "Hangs let people in a room talk to each other live. They run through Cloudflare's Realtime SFU, with an app in your Cloudflare account.";
+      export function Demo({ name, ok }: { name: string; ok: boolean }) {
         const mode = "dark";
+        const check = name === "Sign in";
+        const status = ok ? "Loading people…" : "No other people are available to message yet.";
         return (
-          <button type="button" aria-label="Send message" title="Search">
-            Sign in
-          </button>
+          <ListRow name="Room-wide mentions">
+            <input name="Search" type="button" />
+            <button type="button" aria-label="Send message" title="Search">
+              Sign in
+            </button>
+          </ListRow>
         );
       }
     `;
     const output = transformSourceToJapanese(input, "/repo/apps/web/src/components/demo.tsx", dict);
+    expect(output).toContain("ルーム内のメンバーとリアルタイムで音声・ビデオ通話ができます");
+    expect(output).toContain('name="ルーム全体メンション"');
+    expect(output).toContain('<input name="Search" type="button" />');
+    expect(output).toContain('name === "Sign in"');
+    expect(output).toContain('"メッセージを送信できる他のメンバーがまだいません。"');
     expect(output).toContain('aria-label="メッセージを送信"');
     expect(output).toContain('title="検索"');
     expect(output).toContain("サインイン");
     expect(output).toContain('const mode = "dark"');
-    expect(output).toContain('type="button"');
   });
 
   it("translates template expressions with Japanese word order", () => {
