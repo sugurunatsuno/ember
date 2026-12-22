@@ -6,6 +6,7 @@ import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import { APP_VERSION_PATH, assetsInHtml, type AppVersion } from "./src/lib/updates.ts";
+import { japaneseUi } from "./locales/ja-plugin.ts";
 
 /**
  * Serves each icon a room can have as an SVG of its own, which `RoomIcon` draws: Lucide's at
@@ -110,7 +111,7 @@ function appVersion(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), roomIcons(), emojiData(), oneAppScript(), appVersion()],
+  plugins: [japaneseUi(), react(), tailwindcss(), roomIcons(), emojiData(), oneAppScript(), appVersion()],
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "src"),
