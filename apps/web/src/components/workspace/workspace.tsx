@@ -37,6 +37,7 @@ import { updateOf } from "@/lib/release-check";
 import { isQuietWelcome, markedUnread } from "@/lib/room-list";
 import { cn } from "@/lib/utils";
 import { afterNavigating, leave, messagePath, navigate, pageMark, roomPath, routeOf, THREADS_PATH, useHash, useRoute, useVisit, type Route } from "@/hooks/use-route";
+import { GetTheApp } from "./get-the-app";
 import { HangsContext, joinsNoHang, NO_HANGS, type Hangs } from "./hang-button";
 import { MovedNotice } from "./moved-notice";
 import { KeyboardShortcutsDialog } from "./keyboard-shortcuts-dialog";
@@ -1142,8 +1143,14 @@ export function Workspace({ me, workspaceName, emailConfigured = true, onEmailCo
             <div className="contents max-md:hidden [&>*]:row-span-2" onClick={showAllForLink}>
               {rail}
               {!settings && (
-                <aside aria-label="Conversations" data-on-frame className="min-h-0 overflow-hidden border-r">
+                <aside
+                  aria-label="Conversations"
+                  data-on-frame
+                  // The list, which scrolls, fades out as it reaches Get the App, while that's under it.
+                  className="flex min-h-0 flex-col overflow-hidden border-r has-[>section]:[&>:first-child]:[mask-image:linear-gradient(#000_calc(100%-20px),transparent)]"
+                >
                   {sidebar}
+                  <GetTheApp workspaceName={workspaceName} />
                 </aside>
               )}
             </div>

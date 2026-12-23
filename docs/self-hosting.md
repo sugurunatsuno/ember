@@ -821,6 +821,10 @@ Without them push is off, and `/api/health` tells an administrator why. Keep the
 use it: browsers subscribe with its public key, so a new pair leaves everyone to turn notifications
 on again. A pair from Campfire's `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` works as it is.
 
+Each person turns notifications on in each of their browsers, with the bell in a room's header. While
+push is on, Ember also offers them once, as it first opens as an installed app, where the bell is
+easily missed. Not now leaves them to the bell.
+
 A new message is pushed from its room's Durable Object as the room tells the Workspace of it, to the
 subscriptions of the members who aren't viewing the room and want to hear of it: each person keeps
 one for each browser they turned notifications on in, which saves it again each time Ember opens

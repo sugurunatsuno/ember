@@ -234,7 +234,8 @@ The Desktop workflow publishes main's, signed and notarized as above, when it's 
 - each chip's zip and disk image, named with the version, such as `Ember-1.0.0-mac-arm64.zip`, with their
   block maps, which let an update download only what's changed;
 - the disk images again as `Ember-mac-arm64.dmg`, for Apple silicon, and `Ember-mac-x64.dmg`, for Intel,
-  whose addresses don't change, for a download page to link to;
+  whose addresses don't change, since every Ember links to them from **Get the App**, which it offers
+  people using it in a browser on a Mac (`apps/web/src/lib/mac-app.ts`);
 - and last the feed, `latest-mac.yml`, which offers the version to every copy of the app.
 
 Every signed build updates itself from the downloads once the workflow has their address, the ones kept
