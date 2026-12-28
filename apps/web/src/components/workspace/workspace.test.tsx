@@ -1747,6 +1747,26 @@ describe("Get the App", () => {
     await user.click(screen.getByRole("button", { name: "Open conversations" }));
     expect(offerIn(screen.getByRole("dialog", { name: "Conversations" }))).not.toBeInTheDocument();
   });
+
+  it("still gives the address to enter in the app once they're back from community settings, whose links take the conversations' place", async () => {
+    inAMacBrowser();
+    const { user } = showWorkspace("/rooms/general");
+    await roomHeading();
+    const offer = () => offerIn(screen.getByRole("complementary", { name: "Conversations" }));
+    const link = within(offer()!).getByRole("link", { name: "Get the App" });
+    // jsdom has no way to follow it.
+    link.addEventListener("click", (event) => event.preventDefault());
+    await user.click(link);
+    expect(offer()).toHaveTextContent("When Ember opens, enter this address.");
+
+    await user.click(within(screen.getByRole("navigation", { name: "Workspace" })).getByRole("link", { name: "Workspace" }));
+    await communitySettings();
+    expect(screen.queryByRole("complementary", { name: "Conversations" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: "Go Back" }));
+    expect(await roomHeading()).toHaveTextContent("general");
+    expect(offer()).toHaveTextContent("When Ember opens, enter this address.");
+    expect(within(offer()!).getByRole("link", { name: "Intel Mac? Get this one instead" })).toBeInTheDocument();
+  });
 });
 
 describe("Live sidebar updates", () => {

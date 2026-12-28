@@ -30,14 +30,24 @@ function rememberDone() {
   }
 }
 
-/** What the card shows: the offer, then, in the tab they get the app from, the address it asks for as it first opens. */
-type Showing = "offer" | "address" | null;
+/**
+ * What the card shows: the offer, then, in the tab they get the app from, the address it asks for as it
+ * first opens, with Intel's app too where the browser hadn't said which chip this Mac has.
+ */
+type Showing = "offer" | { intelToo: boolean } | null;
 
-/** Get the App, at the foot of the conversations beside the page, where the Mac app could take the browser's place. */
-export function GetTheApp({ workspaceName }: { workspaceName: string }) {
+interface MacAppOffer {
+  showing: Showing;
+  /** Is done with the offer, in this browser for good, and shows `next` in its place. */
+  finish: (next: Showing) => void;
+}
+
+/**
+ * Get the App as the workspace keeps it until Ember opens again, since the card goes with the conversations
+ * while the links of community settings take their place, and comes back with them.
+ */
+export function useMacAppOffer(): MacAppOffer {
   const [showing, setShowing] = useState<Showing>(() => (canUseMacApp() && !isDone() ? "offer" : null));
-  // Installed from the browser, Ember is in the Dock already.
-  const installed = useMediaQuery("(display-mode: standalone)");
   useEffect(() => {
     // Another tab is done with it.
     const heard = ({ key }: StorageEvent) => {
@@ -46,26 +56,37 @@ export function GetTheApp({ workspaceName }: { workspaceName: string }) {
     window.addEventListener("storage", heard);
     return () => window.removeEventListener("storage", heard);
   }, []);
-  if (showing === null || installed) return null;
 
   const finish = (next: Showing) => {
     rememberDone();
     setShowing(next);
   };
-  return <MacAppCard workspaceName={workspaceName} getting={showing === "address"} onGet={() => finish("address")} onDismiss={() => finish(null)} />;
+  return { showing, finish };
+}
+
+/** Get the App, at the foot of the conversations beside the page, where the Mac app could take the browser's place. */
+export function GetTheApp({ workspaceName, offer: { showing, finish } }: { workspaceName: string; offer: MacAppOffer }) {
+  // Installed from the browser, Ember is in the Dock already.
+  const installed = useMediaQuery("(display-mode: standalone)");
+  if (showing === null || installed) return null;
+  return <MacAppCard workspaceName={workspaceName} showing={showing} onGet={(intelToo) => finish({ intelToo })} onDismiss={() => finish(null)} />;
 }
 
 interface CardProps {
   workspaceName: string;
-  /** Whether the app is on its way. */
-  getting: boolean;
-  onGet: () => void;
+  showing: NonNullable<Showing>;
+  /** Called as they get the app, with whether to offer them Intel's too. */
+  onGet: (intelToo: boolean) => void;
   onDismiss: () => void;
 }
 
 /** The card, a piece of the page lying on the frame, with the app's icon in Ember's own appearance. */
-function MacAppCard({ workspaceName, getting, onGet, onDismiss }: CardProps) {
+function MacAppCard({ workspaceName, showing, onGet, onDismiss }: CardProps) {
   const id = useId();
+  /** Whether the app is on its way. */
+  const getting = showing !== "offer";
+  // The address takes focus from the link it replaces, and from nothing as the card comes back with it.
+  const [offered] = useState(!getting);
   const [chip, setChip] = useState<MacChip | null>(null);
   // An answer that comes once they've got the app is too late: they got Apple silicon's, so Intel's still has to be offered.
   useEffect(() => {
@@ -97,11 +118,11 @@ function MacAppCard({ workspaceName, getting, onGet, onDismiss }: CardProps) {
         </div>
       </div>
       {getting ? (
-        <ServerAddress describedBy={`${id}-about`} intelToo={chip === null} />
+        <ServerAddress describedBy={`${id}-about`} intelToo={showing.intelToo} takesFocus={offered} />
       ) : (
         // The server's address is nobody else's to hear, so the downloads aren't told where the link was.
         <Button asChild size="sm" className="mt-2.5 w-full font-bold">
-          <a href={MAC_APP[chip ?? "apple"]} rel="noreferrer" onClick={onGet}>
+          <a href={MAC_APP[chip ?? "apple"]} rel="noreferrer" onClick={() => onGet(chip === null)}>
             Get the App
           </a>
         </Button>
@@ -119,10 +140,10 @@ function MacAppCard({ workspaceName, getting, onGet, onDismiss }: CardProps) {
 }
 
 /**
- * This server's address, to copy into the app, which takes focus from the link it replaces, and with
- * `intelToo`, the app for the other chip, for a browser that hadn't said which chip this Mac has.
+ * This server's address, to copy into the app, which takes focus with `takesFocus`, and with `intelToo`,
+ * the app for the other chip, for a browser that hadn't said which chip this Mac has.
  */
-function ServerAddress({ describedBy, intelToo }: { describedBy: string; intelToo: boolean }) {
+function ServerAddress({ describedBy, intelToo, takesFocus }: { describedBy: string; intelToo: boolean; takesFocus: boolean }) {
   const { customDomain } = useAccount();
   const host = customDomain ?? location.host;
   // Copied whole, as a browser's address bar does, since the app takes a host alone on this computer for http.
@@ -131,7 +152,7 @@ function ServerAddress({ describedBy, intelToo }: { describedBy: string; intelTo
     <>
       <button
         type="button"
-        autoFocus
+        autoFocus={takesFocus}
         title="Copy"
         aria-label={`Copy ${host}`}
         aria-describedby={describedBy}

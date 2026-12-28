@@ -187,7 +187,7 @@ import { webPush } from "./push/keys";
 import { reportPayload } from "./push/payload";
 import { AddressLimit, FixedWindowLimit } from "./rate-limit";
 import { urlOf } from "./request-url";
-import { OPEN_ROOMS_ONLY, sessionTag } from "./revocations";
+import { claimTag, connectionTag, EVERY_CONNECTION, OPEN_ROOMS_ONLY, sessionTag } from "./revocations";
 import type { HangChange, RoomEvent } from "./room-log";
 import { searchIndex } from "./search-index";
 import type { RoomReaders } from "./search-words";
@@ -319,8 +319,8 @@ export interface OutsideAccess {
   resource: string | null;
 }
 
-/** As whom an AI app acts, and what it's allowed, which say which rooms it reaches. */
-export type OutsideReach = Pick<OutsideAccess, "userId" | "scopes">;
+/** By which connection an AI app acts, as whom, and what it's allowed, which say which rooms it reaches: none once the connection has ended. */
+export type OutsideReach = Pick<OutsideAccess, "connectionId" | "userId" | "scopes">;
 
 /** The person an AI app sends a message as, in a room they're in, as the room keeps who wrote it. */
 export interface OutsideSender {
@@ -656,10 +656,17 @@ const reaches = (scopes: readonly OutsideScope[], kind: RoomKind | null) => !isP
 
 /**
  * The tags of what an AI app connected as `userId` with `scopes` sends to a room, a revocation of which
- * there turns it away: its person's, and, unless it reaches private rooms, the room's being made private
- * (`OPEN_ROOMS_ONLY`).
+ * there turns it away: its person's, their account's having become its address's owner's (`claimTag`),
+ * its connection's having ended, by itself (`connectionTag`) or with every other (`EVERY_CONNECTION`),
+ * and, unless it reaches private rooms, the room's being made private (`OPEN_ROOMS_ONLY`).
  */
-const outsideTagsOf = (userId: UserId, scopes: readonly OutsideScope[]) => (scopes.includes("private") ? [userId] : [userId, OPEN_ROOMS_ONLY]);
+const outsideTagsOf = ({ connectionId, userId, scopes }: OutsideReach) => [
+  userId,
+  claimTag(userId),
+  connectionTag(connectionId),
+  EVERY_CONNECTION,
+  ...(scopes.includes("private") ? [] : [OPEN_ROOMS_ONLY]),
+];
 
 /** The levels someone who `picked` them has of @ember's dials, where each starts for one they haven't picked, no higher than `most`. */
 const levelsOf = (picked: AssistantPicks | null, most: AnswerLevels): AnswerLevels =>
@@ -1911,10 +1918,31 @@ export class Workspace extends DurableObject<Env> {
    * and forgets every app that registered, so turning it on again starts afresh.
    */
   async changeOutsideAi(credentials: Credentials, on: boolean): Promise<OutsideAiSettings | "forbidden" | null> {
-    return this.administerAccount(credentials, async (account) => {
-      if (account.outsideAi !== on) await this.saveAccount({ ...account, outsideAi: on }, (now) => this.outside.turn(on, now));
-      return { on };
-    });
+    return this.afterQueuing(() =>
+      this.administerAccount(credentials, async (account) => {
+        if (account.outsideAi !== on) {
+          await this.saveAccount({ ...account, outsideAi: on }, (now) => this.endingConnections((dueAt) => this.outside.turn(on, now, dueAt)));
+        }
+        return { on };
+      }),
+    );
+  }
+
+  /**
+   * Makes `change`, which ends connections of AI apps, queuing having rooms turn away what those apps
+   * were let send there, due at the time it's given, and answers whether it queued any. The rooms hear
+   * of it before whatever this is part of answers (`afterQueuing`), as they do of a session's end: until
+   * then, a message the Workspace let through before may still be on its way there.
+   */
+  private async endingConnections(change: (dueAt: number) => Promise<boolean>): Promise<void> {
+    const now = Date.now();
+    // As when signing out, until the database says it queued nothing.
+    let queued = true;
+    try {
+      queued = await change(now);
+    } finally {
+      if (queued) await this.revocationsQueued(now);
+    }
   }
 
   /**
@@ -1985,11 +2013,11 @@ export class Workspace extends DurableObject<Env> {
     next: NextOutsideTokens,
   ): Promise<{ scope: string } | "off" | null> {
     if (!(await this.outsideAi())) return "off";
-    return this.oneAtATime(async () => {
+    return this.closingSockets(async () => {
       const connection = await this.outside.byCode(codeDigest);
       if (!connection || connection.clientId !== proof.clientId) return null;
       if (connection.exchanged) {
-        await this.outside.forget(connection.id);
+        await this.endingConnections((dueAt) => this.outside.forget(connection.id, dueAt));
         return null;
       }
       if (proof.redirectUri !== null && proof.redirectUri !== connection.redirectUri) return null;
@@ -2010,11 +2038,12 @@ export class Workspace extends DurableObject<Env> {
    */
   async refreshOutside(refreshDigest: string, clientId: string, next: NextOutsideTokens): Promise<{ scope: string } | "off" | null> {
     if (!(await this.outsideAi())) return "off";
-    return this.oneAtATime(async () => {
+    return this.closingSockets(async () => {
       const now = Date.now();
       const connection = await this.outside.byRefresh(refreshDigest);
       if (!connection) {
-        await this.outside.forgetSpent(refreshDigest, new Date(now).toISOString());
+        const copied = await this.outside.spentBy(refreshDigest, new Date(now).toISOString());
+        if (copied !== null) await this.endingConnections((dueAt) => this.outside.forget(copied, dueAt));
         return null;
       }
       if (connection.clientId !== clientId || connection.refreshExpiresAt === null || connection.refreshExpiresAt <= new Date(now).toISOString()) return null;
@@ -2025,7 +2054,10 @@ export class Workspace extends DurableObject<Env> {
 
   /** Ends the connection of the AI app `clientId` one of whose tokens has the digest `tokenDigest`, if there is one, as the app asks when it's disconnected there. */
   async revokeOutside(tokenDigest: string, clientId: string): Promise<void> {
-    await this.outside.forgetByToken(tokenDigest, clientId);
+    await this.closingSockets(async () => {
+      const id = await this.outside.withToken(tokenDigest, clientId);
+      if (id !== null) await this.endingConnections((dueAt) => this.outside.forget(id, dueAt));
+    });
   }
 
   /**
@@ -2052,35 +2084,46 @@ export class Workspace extends DurableObject<Env> {
   async disconnectOutside(credentials: Credentials, id: string): Promise<OutsideConnection[] | "not found" | "off" | "forbidden" | null> {
     const person = await this.outsidePerson(credentials);
     if (!person || typeof person === "string") return person;
-    if (!(await this.outside.disconnect(person.user.id, id))) return "not found";
-    return (await this.outside.connectionsOf(person.user.id, new Date().toISOString())).map(shownConnection);
+    return this.closingSockets(async () => {
+      if ((await this.outside.byId(id))?.userId !== person.user.id) return "not found";
+      await this.endingConnections((dueAt) => this.outside.forget(id, dueAt));
+      return (await this.outside.connectionsOf(person.user.id, new Date().toISOString())).map(shownConnection);
+    });
   }
 
-  /** The rooms an AI app connected as `userId` with `scopes` lists: those they're in that it reaches (`reaches`). */
-  async outsideRooms({ userId, scopes }: OutsideReach): Promise<SidebarRoom[]> {
-    return (await this.store.roomsFor(userId)).rooms.filter(({ kind }) => reaches(scopes, kind));
+  /** The rooms an AI app connected as `userId` with `scopes` lists: those they're in that it reaches (`reaches`), while it's connected still. */
+  async outsideRooms({ connectionId, userId, scopes }: OutsideReach): Promise<SidebarRoom[]> {
+    const [connection, { rooms }] = await Promise.all([this.outside.byId(connectionId), this.store.roomsFor(userId)]);
+    return connection ? rooms.filter(({ kind }) => reaches(scopes, kind)) : [];
   }
 
   /**
    * The rooms an AI app connected as `userId` with `scopes` may read and search: those it reaches
-   * (`reaches`) of the rooms they're in, the ones they've hidden too, as their own search has them.
+   * (`reaches`) of the rooms they're in, the ones they've hidden too, as their own search has them, while
+   * it's connected still.
    */
-  async outsideReadable({ userId, scopes }: OutsideReach): Promise<Room[]> {
-    return (await this.store.searcherOf(userId, null)).rooms.filter(({ kind }) => reaches(scopes, kind));
+  async outsideReadable({ connectionId, userId, scopes }: OutsideReach): Promise<Room[]> {
+    const [connection, { rooms }] = await Promise.all([this.outside.byId(connectionId), this.store.searcherOf(userId, null)]);
+    return connection ? rooms.filter(({ kind }) => reaches(scopes, kind)) : [];
   }
 
   /**
    * The person `userId` as an AI app connected as them with `scopes` sends a message to room `roomId`,
    * with what the room turns it away for and when this checked, as a room's socket has them: null unless
-   * they're in the room and it's one the app reaches (`reaches`), or "limited" once their apps have sent
-   * as many in a minute as they may.
+   * the app is connected still, they're in the room and it's one the app reaches (`reaches`), or "limited"
+   * once their apps have sent as many in a minute as they may.
    */
-  async outsideSender({ userId, scopes }: OutsideReach, roomId: RoomId): Promise<OutsideSender | "limited" | null> {
+  async outsideSender({ connectionId, userId, scopes }: OutsideReach, roomId: RoomId): Promise<OutsideSender | "limited" | null> {
     // Before anything is read, as `roomAccess` takes it.
     const authorizedAt = Date.now();
-    const [[user], { member }, kind] = await Promise.all([this.store.peopleWithIds([userId]), this.store.roomAccess(roomId, userId, null), this.store.roomKind(roomId)]);
-    if (!user || !member || !reaches(scopes, kind)) return null;
-    return this.outsideSends.attempt(userId) ? { user, tags: outsideTagsOf(userId, scopes), authorizedAt } : "limited";
+    const [connection, [user], { member }, kind] = await Promise.all([
+      this.outside.byId(connectionId),
+      this.store.peopleWithIds([userId]),
+      this.store.roomAccess(roomId, userId, null),
+      this.store.roomKind(roomId),
+    ]);
+    if (!connection || !user || !member || !reaches(scopes, kind)) return null;
+    return this.outsideSends.attempt(userId) ? { user, tags: outsideTagsOf({ connectionId, userId, scopes }), authorizedAt } : "limited";
   }
 
   /**
@@ -3331,7 +3374,8 @@ export class Workspace extends DurableObject<Env> {
    * Accounts are linked by the issuer and the member's id there, never matched by email address, but for
    * one the single sign-on provider says it verified, while the Single sign-on card says to go by those,
    * or one a code Ember emailed proved the Memberful member's, which links whoever here has it, once, if
-   * only one person does, who proved it theirs here too (`linkVerifiedEmail`).
+   * only one person does, who proved it theirs here too, or, while Memberful is members only, whoever they
+   * are (`linkVerifiedEmail`).
    * What it said of their membership, as of `readAt`, is gone by as a check's is (`settleMembership`),
    * unless the Workspace has gone by a newer read: a member whose membership has lapsed, or who is in no
    * group the card lets in, is suspended, their sessions elsewhere ending, and one whose membership is
@@ -3364,7 +3408,7 @@ export class Workspace extends DurableObject<Env> {
       const otherWays = await this.otherWays(account);
       // Only an account that lets its person in is linked by email address, lest linking it suspend them.
       const byEmail = joins && member.subscribed;
-      const linked = (await this.store.linkedPerson(issuer, member.id, otherWays)) ?? (byEmail ? await this.linkVerifiedEmail(via, issuer, member, readAt, otherWays) : null);
+      const linked = (await this.store.linkedPerson(issuer, member.id, otherWays)) ?? (byEmail ? await this.linkVerifiedEmail(account, via, issuer, member, readAt, otherWays) : null);
       if (linked) {
         await this.keepChecking(via, kept);
         if (linked.status === "deactivated" || linked.status === "banned") return "refused";
@@ -3380,10 +3424,7 @@ export class Workspace extends DurableObject<Env> {
       }
       if (!joins) return "off";
       if (!member.subscribed) return "membership";
-      // Nobody can take an agent's name, which Memberful knows nothing of, nor one with a blocked word.
-      const [agents, { check: blocks }] = await Promise.all([this.store.agentEntries(), this.blockedWordsNow()]);
-      const unlikeAgents = (name: string) => !agents.some((agent) => sameName(agent.name, name));
-      const free = (name: string) => unlikeAgents(name) && !blocks(name);
+      const { unlikeAgents, free } = await this.namesFree();
       // "Member" is Ember's word, not theirs, so blocking it can't leave them nameless.
       const name = member.names.find(free) ?? namelessMember(unlikeAgents);
       const session: StoredSession = { id: sortableId(), user: { id: sortableId(), name }, administrator: false, guest: false, lastActiveAt: Date.now(), theme: null };
@@ -3427,6 +3468,27 @@ export class Workspace extends DurableObject<Env> {
     });
   }
 
+  /** Which names aren't an agent's, and which of those are `free` for someone signing in elsewhere: nobody can take an agent's name, which Memberful knows nothing of, nor one with a blocked word. */
+  private async namesFree(): Promise<{ unlikeAgents: (name: string) => boolean; free: (name: string) => boolean }> {
+    const [agents, { check: blocks }] = await Promise.all([this.store.agentEntries(), this.blockedWordsNow()]);
+    const unlikeAgents = (name: string) => !agents.some((agent) => sameName(agent.name, name));
+    return { unlikeAgents, free: (name) => unlikeAgents(name) && !blocks(name) };
+  }
+
+  /**
+   * Gives `userId`, whom an account elsewhere has just been linked to, a username made from their name, as
+   * someone new who signs in with one starts with, while they have none, as people who joined with a
+   * password, or set Ember up, do until they pick one. Everyone's workspace sockets hear of it.
+   */
+  private async giveUsername(userId: UserId): Promise<void> {
+    const person = await this.store.person(userId);
+    if (!person || person.username !== null) return;
+    const username = await this.firstFreeUsername(person.name, (await this.namesFree()).free);
+    if (username === null) return;
+    await this.store.giveUsername(userId, username, new Date().toISOString());
+    await this.publishPerson(userId);
+  }
+
   /**
    * The username someone new called `name` starts with: `usernameFrom` it, or that with the first number
    * from 2 that makes it nobody's, nor @ember's name or one that `free` says is an agent's, or null if
@@ -3453,14 +3515,29 @@ export class Workspace extends DurableObject<Env> {
    * Links `member`'s account at `issuer`, which `via` signs in with, to whoever here has the email address
    * verified as theirs, as signing in for the first time does (`signInElsewhere`): one the single sign-on
    * provider says it verified, while the Single sign-on card says to go by those, or one a code Ember
-   * emailed proved the Memberful member's (`signInWithMemberfulCode`). Answers whom it linked, as signing
-   * in finds them.
+   * emailed proved the Memberful member's (`signInWithMemberfulCode`). While Memberful is members only in
+   * `account`, the code is how everyone signs in, so it links an administrator too, and someone who never
+   * proved the address theirs, whose account is the member's alone from then on (`claimAccount`), rather
+   * than asking for a password that signs no other member in. Answers whom it linked, as signing in finds
+   * them.
    */
-  private async linkVerifiedEmail(via: SignInElsewhere, issuer: string, member: MemberElsewhere, readAt: number, otherWays: OtherWays): Promise<LinkedPerson | null> {
+  private async linkVerifiedEmail(
+    account: JoinableAccount | null,
+    via: SignInElsewhere,
+    issuer: string,
+    member: MemberElsewhere,
+    readAt: number,
+    otherWays: OtherWays,
+  ): Promise<LinkedPerson | null> {
     if (!member.emailVerified || member.emailAddress === null) return null;
     if (via === "sso" && !(await this.ssoProvider())?.linksVerifiedEmails) return null;
-    const userId = await this.store.linkVerifiedEmail(linkedAccountOf(issuer, member), via, member.emailAddress, readAt, new Date().toISOString());
-    return userId === null ? null : this.store.linkedPerson(issuer, member.id, otherWays);
+    const byCodeAlone = via === "memberful" && rulesOf(account, via).only;
+    const unproven = byCodeAlone ? await this.store.unprovenHolder(member.emailAddress, issuer) : null;
+    if (unproven !== null) await this.claimAccount(unproven);
+    const userId = await this.store.linkVerifiedEmail(linkedAccountOf(issuer, member), via, member.emailAddress, readAt, new Date().toISOString(), byCodeAlone);
+    if (userId === null) return null;
+    await this.giveUsername(userId);
+    return this.store.linkedPerson(issuer, member.id, otherWays);
   }
 
   /**
@@ -3623,6 +3700,7 @@ export class Workspace extends DurableObject<Env> {
       const connected = await this.store.connectIdentity(connecting, linkedAccountOf(issuer, member), via, readAt, !member.subscribed, new Date().toISOString(), kept);
       if (!connected) return "refused";
       this.linkedSites.add(issuer);
+      await this.giveUsername(userId);
     }
     await this.keepChecking(via, kept);
     if (tokenDigest === null) {
@@ -3893,13 +3971,32 @@ export class Workspace extends DurableObject<Env> {
    * password it replaces, from inside a change that's closing sockets (`closingSockets`).
    */
   private async replacePassword(userId: UserId, passwordDigest: string, resetCodeDigest: string | null = null): Promise<void> {
+    await this.endingSessionsOf(userId, (dueAt, now) => this.store.resetPassword(userId, passwordDigest, CloseCode.Reconnect, dueAt, now, resetCodeDigest));
+  }
+
+  /**
+   * Makes the account of `userId`, who never proved its email address theirs, the address's owner's, whom a
+   * code Ember emailed just proved it to be, ending whatever way in anyone else had (`Store.claimAccount`),
+   * from inside a change that's closing sockets (`closingSockets`).
+   */
+  private async claimAccount(userId: UserId): Promise<void> {
+    await this.endingSessionsOf(userId, (dueAt, now) => this.store.claimAccount(userId, CloseCode.Reconnect, dueAt, now));
+    // Read after its sessions ended, so it's later than any check that let one of them into a room.
+    await this.store.keepClaimedAt(userId, new Date().toISOString());
+  }
+
+  /**
+   * Saves `change`, which ends every session of `userId`, unlinking accounts elsewhere, and queues closing
+   * their sockets, due at `dueAt`, answering whether it queued any, and closes those here at once.
+   */
+  private async endingSessionsOf(userId: UserId, change: (dueAt: number, now: string) => Promise<boolean>): Promise<void> {
     const now = Date.now();
     // As when signing out, until the database says it queued nothing.
     let queued = true;
     try {
       queued = await this.sessions.change(
         (session) => session.user.id === userId,
-        () => this.store.resetPassword(userId, passwordDigest, CloseCode.Reconnect, now, new Date(now).toISOString(), resetCodeDigest),
+        () => change(now, new Date(now).toISOString()),
       );
       this.cancelPasswordResets(userId);
     } finally {
@@ -4181,9 +4278,10 @@ export class Workspace extends DurableObject<Env> {
    * right, which spends it, unless Memberful can't be asked. A code emailed for another site than `api`'s,
    * as before an administrator gave Ember another site's keys, answers "failed". The code proves the
    * address is the member's, so it links them to whoever here proved it theirs too, by joining with a
-   * link emailed to it, where signing in on Memberful's page asks them for their password
-   * (`linkVerifiedEmail`). Anyone else here with the address is asked for theirs too, which connects the
-   * member's account (`connectMemberfulMatch`), so the answer has it.
+   * link emailed to it, where signing in on Memberful's page asks them for their password, and, while
+   * Memberful is members only, to whoever here has it (`linkVerifiedEmail`). Anyone else here with the
+   * address is asked for theirs too, which connects the member's account (`connectMemberfulMatch`), so
+   * the answer has it.
    */
   async signInWithMemberfulCode(ip: string, emailAddress: string, codeDigest: string, api: MemberfulApi, tokenDigest: string, client: Client): Promise<MemberfulCodeOutcome> {
     if (!this.signInAttempts.attempt(ip)) return "limited";
@@ -5971,10 +6069,13 @@ export class Workspace extends DurableObject<Env> {
   /**
    * `writerId` as they're named now, while they're in room `roomId`, for a message they scheduled there,
    * which the room sends as theirs only then: null once they've left it, been removed from it, or can't
-   * sign in to Ember.
+   * sign in to Ember, and "claimed since" when their account became theirs alone (`claimAccount`) after
+   * `authorizedAt`, when the tab they scheduled it from was let in (`roomAccess`), if the room says, as one
+   * from before a deployment doesn't.
    */
-  async scheduledWriter(roomId: RoomId, writerId: UserId): Promise<User | null> {
-    return (await this.store.roomMember(roomId, writerId))?.member ?? null;
+  async scheduledWriter(roomId: RoomId, writerId: UserId, authorizedAt?: string): Promise<User | "claimed since" | null> {
+    const writer = (await this.store.roomMember(roomId, writerId))?.member ?? null;
+    return writer && authorizedAt !== undefined && (await this.store.claimedSince(writerId, authorizedAt)) ? "claimed since" : writer;
   }
 
   /** Whether `agentId` is one tools are picked for: @ember, whether or not it has answered yet, or an agent. */

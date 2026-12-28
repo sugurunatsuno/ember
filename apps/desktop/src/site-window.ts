@@ -105,9 +105,9 @@ export class SiteWindows {
     return this.#lastShown === null ? undefined : this.#sites.find(this.#lastShown);
   }
 
-  /** Whether any of the app's windows is showing but the site with `id`'s, its own and those its pages opened. */
+  /** Whether any site is showing but the one with `id`. */
   anyShowingBut(id: string): boolean {
-    return BrowserWindow.getAllWindows().some((window) => isShowing(window) && this.#idOf(window) !== id);
+    return this.#sites.list().some((site) => site.id !== id && this.#showing(site.id));
   }
 
   /**

@@ -56,6 +56,14 @@ test.describe("Get the App", () => {
     await offer(ada.page).getByRole("link", { name: "Intel Mac? Get this one instead" }).click();
     await expect.poll(() => asked.slice(1)).toEqual([{ file: "Ember-mac-x64.dmg", from: undefined }]);
 
+    // Community settings' links take the conversations' place, which have the address still back in the room.
+    await ada.page.getByRole("navigation", { name: "Workspace" }).getByRole("link", { name: "Workspace" }).click();
+    await expect(ada.page).toHaveTitle("Community settings");
+    await expect(offer(ada.page)).toHaveCount(0);
+    await ada.page.getByRole("link", { name: "Go Back" }).click();
+    await expect(ada.page).toHaveURL(room);
+    await expect(offer(ada.page).getByRole("button", { name: `Copy ${host}` })).toBeVisible();
+
     await ada.page.reload();
     await ada.connected();
     await expect(offer(ada.page)).toHaveCount(0);

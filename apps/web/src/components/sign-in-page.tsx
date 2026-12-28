@@ -38,7 +38,8 @@ import { forgetSsoOutcome, ssoOutcomeOnArrival } from "@/lib/sso";
 // offers signing in with Memberful instead, and the email and password form to those who ask for it:
 // administrators, and members with an account from before, whose password then asks them to connect
 // their Memberful account. Someone who signed in with Memberful first, and whose email address there is
-// someone's here, is asked for the password on the form, which connects the two. Otherwise, while
+// someone's here, is asked for the password on the form, which connects the two, or for a code at that
+// address while the card asks for those, which connects them without one. Otherwise, while
 // Memberful's members sign in with it, the card links to that under the form. While Ember can email
 // Memberful's members a code to sign in with, the card asks for that itself, in place of sending them to
 // Memberful's page, which it links to under its form. Single sign-on works the same way, named as the
@@ -84,6 +85,9 @@ const REFUSALS = new Set([401, 403, 429]);
 /** What a sign-in that failed on Ember's side says, the password typed being as likely right as not. */
 const SIGN_IN_FAILED = "Ember couldn't sign you in just now. Please try again.";
 
+/** What the card says as it asks someone back from Memberful's page for a code, since their email address there is someone's here. */
+const CODE_CONNECTS = "Your Memberful email matches an account here. Get a code by email to connect the two and sign in.";
+
 /** What the link to sign in with single sign-on asks, apart from Memberful's "Member?", which can be beside it. */
 const SSO_QUESTION = "Use single sign-on?";
 
@@ -123,14 +127,16 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   const away: Way = membersOnly && !ssoOnly && codes ? "code" : "elsewhere";
   const [arrival] = useState(problemOnArrival);
   const [addressOnArrival] = useState(() => new URLSearchParams(location.search).get("email_address") ?? "");
-  /** What the card said as it asked for the password that connects Memberful, if the browser loaded it again since. */
+  /** What the card said as it asked for the password, or the code, that connects Memberful, if the browser loaded it again since. */
   const [match] = useState(() => (arrival ? null : memberfulMatchOnArrival()));
+  // While Memberful is members only and Ember emails codes, one connects the Memberful account whose email address is someone's here, single sign-on being the only other way in or not.
+  const codeConnects = (arrival?.taken === "memberful" || match?.byCode === true) && membersOnly && codes;
   const [asGuest, setAsGuest] = useState(false);
   /** The address Ember was asked to email a code to, which the card then asks for, or null to ask for an address. */
-  const [codeAsked, setCodeAsked] = useState(() => (codes && !arrival?.taken && !match ? memberfulCodeAskedOnArrival() : null));
-  // The card asks for a code Ember was asked to email still, and someone whose email address elsewhere is someone's here, or whose link asked for it, for a password.
+  const [codeAsked, setCodeAsked] = useState(() => (codes && !arrival?.taken && (!match || match.byCode) ? memberfulCodeAskedOnArrival() : null));
+  // The card asks for a code Ember was asked to email still, and someone whose email address elsewhere is someone's here, unless a code connects the two, or whose link asked for it, for a password.
   const [way, setWay] = useState<Way>(() =>
-    codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken || match || passwordWayOnArrival() ? "password" : away,
+    codeAsked !== null || codeConnects ? "code" : !(membersOnly || ssoOnly) || arrival?.taken || match || passwordWayOnArrival() ? "password" : away,
   );
   const [emailAddress, setEmailAddress] = useState(() => codeAsked ?? match?.emailAddress ?? addressOnArrival);
   const [busy, setBusy] = useState(false);
@@ -138,7 +144,8 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   const [problem, setProblem] = useState<string | null>(() => (arrival && !arrival.taken ? arrival.text : joiningProblemOnArrival()));
   const [refusal, setRefusal] = useState<string | null>(() => (arrival?.taken === "sso" ? arrival.text : null));
   // A valid code or Memberful return can require a password, which connects the two, without anything having gone wrong.
-  const [confirmation, setConfirmation] = useState<string | null>(() => (arrival?.taken === "memberful" ? arrival.text : (match?.text ?? null)));
+  const [confirmation, setConfirmation] = useState<string | null>(() => (way === "code" ? null : arrival?.taken === "memberful" ? arrival.text : (match?.text ?? null)));
+  const [connectingByCode, setConnectingByCode] = useState(codeConnects);
   const [connections, setConnections] = useState<Connection[] | null>(null);
   const connectingMemberful = connections?.length === 1 && connections[0]?.memberful;
   const passwordInput = useRef<HTMLInputElement>(null);
@@ -149,7 +156,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     forgetSsoOutcome();
     forgetJoiningProblem();
     if (arrival?.taken && memberfulCodeAskedOnArrival() !== null) keepMemberfulCodeAsked(null);
-    if (arrival?.taken === "memberful") keepMemberfulMatch({ emailAddress: addressOnArrival, text: arrival.text });
+    if (arrival?.taken === "memberful") keepMemberfulMatch({ emailAddress: addressOnArrival, text: arrival.text, byCode: true });
     forgetQueryParams(...(arrival?.taken ? [SIGN_IN_WAY_PARAM, "email_address"] : [SIGN_IN_WAY_PARAM]));
   }, [arrival, addressOnArrival]);
 
@@ -172,11 +179,12 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     setConfirmation(text);
   }
 
-  /** Forgets that the password would connect Memberful, as when it's for another address. */
+  /** Forgets that the password, or a code, would connect Memberful, as when it's for another address. */
   function forgetConnecting() {
-    if (confirmation === null) return;
+    if (confirmation === null && !connectingByCode) return;
     keepMemberfulMatch(null);
     setConfirmation(null);
+    setConnectingByCode(false);
   }
 
   /** Asks for `next` in place of what the card asks for now, forgetting what went wrong on the last try. */
@@ -279,7 +287,10 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
           <MemberfulCodeEntry
             logo={workspace.account.logo}
             emailAddress={codeAsked}
-            onSignedIn={onSignedIn}
+            onSignedIn={(me) => {
+              forgetConnecting();
+              onSignedIn(me);
+            }}
             onAskAgain={() => changeCodeAsked(null)}
             onTaken={() => {
               changeCodeAsked(null);
@@ -295,6 +306,8 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
             <AuthHeading title={`Sign in to ${workspace.account.name}`} logo={workspace.account.logo}>
               {confirmation ? (
                 <span id="confirm-account" role="status">{confirmation}</span>
+              ) : connectingByCode ? (
+                <span role="status">{CODE_CONNECTS}</span>
               ) : way === "code" ? "Use the email address on your Memberful account." : "Welcome back. Pick up the conversation."}
             </AuthHeading>
             {way === "password" ? (
@@ -347,7 +360,10 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
               <MemberfulCodeRequest
                 siteKey={workspace.turnstileSiteKey}
                 emailAddress={emailAddress}
-                onChange={setEmailAddress}
+                onChange={(address) => {
+                  forgetConnecting();
+                  setEmailAddress(address);
+                }}
                 onAsked={changeCodeAsked}
                 onBusy={setBusy}
                 onProblem={setProblem}

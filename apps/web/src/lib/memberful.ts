@@ -32,15 +32,17 @@ export function forgetMemberfulOutcome(): void {
 export interface MemberfulMatch {
   emailAddress: string;
   text: string;
+  /** Whether the page asks for a code emailed to the address in the password's place, while one connects the account: not once a right one has asked for the password. */
+  byCode?: boolean;
 }
 
 /**
  * The match this page's history entry keeps (`keepMemberfulMatch`), while the browser's cookie keeps the
- * Memberful account, so that the page asks for the password still when it's loaded again.
+ * Memberful account, so that the page asks for the password, or the code, still when it's loaded again.
  */
 export function memberfulMatchOnArrival(): MemberfulMatch | null {
   const kept = (history.state as { memberfulMatch?: (MemberfulMatch & { until: number }) | null } | null)?.memberfulMatch;
-  return kept && kept.until > Date.now() ? { emailAddress: kept.emailAddress, text: kept.text } : null;
+  return kept && kept.until > Date.now() ? { emailAddress: kept.emailAddress, text: kept.text, byCode: kept.byCode } : null;
 }
 
 /** Keeps `match` in this page's history entry for as long as the browser's cookie keeps the Memberful account, or forgets it for null. */

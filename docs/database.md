@@ -351,6 +351,9 @@ Objects, D1 or speed call for something else.
   for five minutes. It turns away a socket the Workspace let through at or before one of them, which
   was checked just before the change and slow to arrive, and any socket let through over a minute
   before it arrives, which a revocation the room has since forgotten could cover.
+  What a connected AI app sends comes by no socket, but a room turns it away in the same way: each
+  connection has a tag of its own, queued for every room its person is in as the connection ends, or
+  they're removed, banned or suspended, and one tag stands for them all as outside AI is turned off.
 - **Bans are Campfire's `bans`.** Banning someone records each address on their sessions in a `bans`
   row (workspace migration 0018), with Campfire's indexes: by address, which a room socket's check
   reads, and by person, which lifting the ban deletes. They're written in the batch that ends the
@@ -818,7 +821,13 @@ Objects, D1 or speed call for something else.
   `sso` setting, its client secret sealed under SESSION_SECRET, beside `sso_join` and `sso_sign_in`.
   `users.email_verified_at` records proof of the current address from an emailed invitation, a link
   to join or a completed password reset by email. Changing the address clears that proof. Linking by
-  email requires verification on both sides and never links an administrator.
+  email requires verification on both sides and never links an administrator, but by a code emailed to
+  a Memberful member while Memberful is members only, which links whoever has the address. An account
+  that never proved it becomes the member's alone then, `users.claimed_at` (workspace migration 0103)
+  says when, and a room holds what was scheduled there from a tab let in before it, which
+  `scheduled_messages.authorized_at` (room migration 0104) says, for its writer to send. Each of the
+  account's rooms has a `pending_revocations` row too, since the Workspace may have said just before
+  that a message come due, or one an AI app sent, was the account's, which the room then turns away.
   Workspace migration 0079 adds what Memberful lacks. `identities.refresh_token` keeps the refresh
   token each sign-in gave, sealed, and `refresh_due_at`, which an index serves, keeps when the
   Workspace's alarm next asks the provider with it, without a queue. Settling one checks that the

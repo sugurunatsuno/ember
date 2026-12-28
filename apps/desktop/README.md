@@ -62,9 +62,11 @@ removes the one in front, which forgets its address and your sign-in there.
 - Every packaged beta checks for updates 30 seconds after startup and every four hours while it runs.
   **Check for Updates…** in the Ember menu on a Mac, or Help on Windows and Linux, checks right away.
   The signed Mac app downloads a new version and installs it at quit, or sooner if
-  you choose **Restart to Update**. Test builds without an installation feed notify you when a new
-  desktop version is published. Click the notification to get the signed Mac app or find Windows
-  and Linux test builds in GitHub Actions. Running from source skips update checks.
+  you choose **Restart to Update**. When you check yourself, a small window shows how far the download
+  is, then offers **Restart Now** or **Later**. You can close it while the version downloads, and
+  **Downloading Update…** in the menu shows it again. Test builds without an installation feed notify
+  you when a new desktop version is published. Click the notification to get the signed Mac app or find
+  Windows and Linux test builds in GitHub Actions. Running from source skips update checks.
 
 Not yet: sharing a screen in a hang, and links that open the app.
 
@@ -143,19 +145,21 @@ The code calls each server added to the app a site, as `sites.ts` keeps them, an
 one Add Site. It is in `src/`: `main.ts` starts the app, `site-window.ts` opens each site's window and keeps it
 to the site (with `navigation.ts`), `site-session.ts` keeps each site's session and what it may use
 (`permissions.ts`), `site-check.ts` checks an address is an Ember, and `pages/` holds the app's own
-pages, Add Site and the page a window shows when its site doesn't answer. A site's pages hand the app
+pages, Add Site and the update window's, which `page-window.ts` opens windows for, and the page a
+site's window shows when the site doesn't answer. A site's pages hand the app
 what Ember's workspace socket says a push would show, since no push service reaches Electron, and how
 many conversations are unread, through `preload/site.cts` and `site-bridge.ts`, which match Ember's
 `apps/web/src/lib/desktop-app.ts`, and the same preload draws the server bar on the site's signed-out
 pages (`server-bar.ts`); `site-notifications.ts` shows the notifications, `app-badge.ts`
 counts the unread on the app's icon (drawn by `badge-image.ts` on Windows), `tray.ts` keeps the
 tray's icon, `app-icon.ts` gives the windows the app's icon in the system's appearance on Windows
-and Linux, `app-updates.ts` installs updates from the packaged feed and checks the published version
+and Linux, `app-updates.ts` installs updates from the packaged feed, whose downloads `update-window.ts`
+shows, and checks the published version
 at `https://update.nyllon.com/ember/mac/latest-mac.yml` for betas without one. `error-reports.ts` sends error reports where it was
 packaged with a PostHog project's key ([Error reports](#error-reports)). Electron's security checklist holds throughout: every window is sandboxed with context
-isolation and no Node, and only two kinds of page have a preload: Add Site's, which exposes one
-function, and the sites' windows', whose bridge, and the server bar's button, the app heeds only from
-the site's own pages, and the button only as someone clicks it.
+isolation and no Node, and only three kinds of page have a preload: Add Site's, which exposes one
+function, the update window's, which exposes two, and the sites' windows', whose bridge, and the server
+bar's button, the app heeds only from the site's own pages, and the button only as someone clicks it.
 
 GitHub Actions' **Desktop** workflow type-checks, tests and packages the app on macOS, Windows and
 Linux whenever a pull request changes it, checks that the Mac app starts, and keeps each system's
