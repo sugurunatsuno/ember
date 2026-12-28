@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountContext, useAccount } from "@/hooks/use-account";
 import { inTheDesktopApp } from "@/test-desktop-app";
 import { inAMacBrowser } from "@/test-mac-browser";
-import { GetTheApp } from "./get-the-app";
+import { GetTheApp, useMacAppOffer } from "./get-the-app";
 
 const APPLE = "https://update.nyllon.com/ember/mac/Ember-mac-arm64.dmg";
 const INTEL = "https://update.nyllon.com/ember/mac/Ember-mac-x64.dmg";
@@ -27,15 +27,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Opens Ember, as a new tab does, in a workspace whose custom domain is `customDomain`. */
+/**
+ * Opens Ember, as a new tab does, in a workspace whose custom domain is `customDomain`. `showConversations`
+ * takes the conversations, with the card at their foot, off the page, as community settings do, or puts them back.
+ */
 function openEmber({ customDomain = null }: { customDomain?: string | null } = {}) {
-  const Page = () => (
-    <AccountContext value={{ ...useAccount(), customDomain }}>
-      <GetTheApp workspaceName="Analytical Engines" />
-    </AccountContext>
-  );
-  const { unmount } = render(<Page />);
-  return { user: userEvent.setup(), close: unmount };
+  const Page = ({ conversations = true }: { conversations?: boolean }) => {
+    const offer = useMacAppOffer();
+    return <AccountContext value={{ ...useAccount(), customDomain }}>{conversations && <GetTheApp workspaceName="Analytical Engines" offer={offer} />}</AccountContext>;
+  };
+  const { unmount, rerender } = render(<Page />);
+  return { user: userEvent.setup(), close: unmount, showConversations: (conversations: boolean) => rerender(<Page conversations={conversations} />) };
 }
 
 const card = () => screen.queryByRole("region", { name: "Ember for Mac" });
@@ -146,6 +148,32 @@ describe("Get the App", () => {
     expect(followed).toEqual([APPLE]);
     await act(async () => answer({ architecture: "x86" }));
     expect(intelLink()).toHaveAttribute("href", INTEL);
+  });
+
+  it.each([
+    ["with Intel's app still where the browser hadn't said which chip it has", undefined, true],
+    ["without Intel's app where the browser had said it's Apple silicon", async () => ({ architecture: "arm" }), false],
+  ])("still gives the address once the conversations it left with are back, %s, taking no focus", async (_, chip, intelToo) => {
+    inAMacBrowser({ chip });
+    const { user, showConversations } = openEmber();
+    await chipKnown();
+    await user.click(getTheApp());
+    showConversations(false);
+    expect(card()).not.toBeInTheDocument();
+    showConversations(true);
+    await chipKnown();
+    expect(card()).toHaveTextContent("When Ember opens, enter this address.");
+    expect(within(card()!).getByRole("button", { name: `Copy ${location.host}` })).not.toHaveFocus();
+    expect(intelLink() !== null).toBe(intelToo);
+  });
+
+  it("isn't offered again with the conversations once another tab is done with it while they're off the page", () => {
+    inAMacBrowser();
+    const { showConversations } = openEmber();
+    showConversations(false);
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: "ember:get-the-app", newValue: "1" })));
+    showConversations(true);
+    expect(card()).not.toBeInTheDocument();
   });
 
   it("gives Ember's custom domain as the address in a tab still at another", async () => {

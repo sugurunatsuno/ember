@@ -38,7 +38,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { credentialsFor, newSessionToken } from "../src/auth";
 import { toHex } from "../src/encoding";
 import type { Env } from "../src/env";
-import type { Workspace } from "../src/workspace";
+import type { OutsideReach, OutsideSender, Workspace } from "../src/workspace";
 import type { WorkspaceStore } from "../src/workspace-store";
 import {
   api,
@@ -50,6 +50,7 @@ import {
   openWorkspaceSocket,
   origin,
   pushBrowser,
+  roomStub,
   shown,
   signIn,
   withWorkspaceEnv,
@@ -1264,6 +1265,38 @@ describe("Memberful memberships", () => {
         expect(session.user.id).toBe(id);
         const { rooms } = (await (await api("/api/sidebar", { headers: as(session) })).json()) as Sidebar;
         expect(rooms.map(({ id }) => id)).toContain(room.id);
+      }),
+    );
+
+    it(
+      "has rooms turn away what an AI app connected as a suspended member had on its way there, and lets it into none until their membership is renewed",
+      hearingWebhooks(async () => {
+        const administrator = await setUpWithMemberful();
+        const site = fakeMemberful();
+        const { id } = (await memberfulSession()).user;
+        const room = (await createRoom("launch", { as: administrator })).id;
+        await workspaceSql(
+          `INSERT INTO outside_connections (id, user_id, client_id, client_name, redirect_uri, scope, code_digest, code_challenge, code_expires_at, created_at)
+           VALUES ('claude', ?, 'an-app', 'Claude', 'https://claude.example', 'read write', 'digest', 'challenge', '2999-01-01T00:00:00.000Z', '')`,
+          id,
+        );
+        const app: OutsideReach = { connectionId: "claude", userId: id, scopes: ["read", "write"] };
+        const sender = (await workspaceStub().outsideSender(app, room)) as OutsideSender;
+        expect(sender.user.id).toBe(id);
+
+        site.member = { ...katherine, subscriptions: [{ active: false }] };
+        await webhook(subscriptionChanged(katherine));
+        await checked();
+        expect(await statusOf(administrator, id)).toBe("suspended");
+        await vi.waitFor(async () => expect(await workspaceSql("SELECT * FROM pending_revocations")).toEqual([]), { timeout: 5_000 });
+        expect(await roomStub(room).createOutsideMessage(room, sender, "<p>Still here</p>")).toBeNull();
+        expect(await workspaceStub().outsideSender(app, room)).toBeNull();
+
+        site.member = katherine;
+        await webhook(subscriptionChanged(katherine, "subscription.renewed"));
+        await checked();
+        const renewed = (await workspaceStub().outsideSender(app, room)) as OutsideSender;
+        expect(await roomStub(room).createOutsideMessage(room, renewed, "<p>Back again</p>")).toMatchObject({ creator: { id }, plainText: "Back again" });
       }),
     );
 

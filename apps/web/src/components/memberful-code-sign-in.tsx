@@ -172,7 +172,6 @@ export function MemberfulCodeEntry({ logo, emailAddress, onSignedIn, onAskAgain,
       keepMemberfulCodeAsked(null);
       // A new page, as Memberful's own sign-in comes back to, where someone new chooses how people here see them.
       if ("joined" in answer) return loadPage(welcomePath(takeReturnPath() ?? "/"));
-      working(false);
       onSignedIn(answer.user);
     } catch (error) {
       working(false);

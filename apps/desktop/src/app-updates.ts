@@ -3,6 +3,7 @@ import type { AppUpdater } from "electron-updater";
 import fs from "node:fs";
 import path from "node:path";
 import { FEED, isLater, latestDiskImageOf, versionOf } from "./update-feed.ts";
+import { UpdateWindow } from "./update-window.ts";
 import { isBeta, shownVersion } from "./version.ts";
 
 /** How long after the app starts it first looks for a new version, so as not to slow its start. */
@@ -20,6 +21,14 @@ export type Updater = Pick<AppUpdater, "autoDownload" | "autoInstallOnAppQuit" |
 /** Where the app is in updating itself: looking for a new version, downloading one, or holding one to install. */
 type UpdateState = "idle" | "looking" | "downloading" | "ready";
 
+/** What went wrong, by where the app was as it did. */
+const PROBLEMS: Record<UpdateState, string> = {
+  idle: "Ember couldn't check for updates",
+  looking: "Ember couldn't check for updates",
+  downloading: "Ember couldn't download the new version",
+  ready: "Ember couldn't install the new version",
+};
+
 /** A packaged beta without its own installation feed can still tell people about new versions. */
 export function updateMode(): "install" | "check" | null {
   if (!app.isPackaged) return null;
@@ -29,13 +38,17 @@ export function updateMode(): "install" | "check" | null {
 
 /**
  * Checks on startup, every few hours and from the menu. A packaged updater can download and install
- * the new version at quit. With no updater, a test build can only notify and offer a link.
+ * the new version at quit, or sooner from the window that shows the download. With no updater, a test
+ * build can only notify and offer a link.
  */
 export class AppUpdates {
   readonly #updater: Updater | null;
+  readonly #window = new UpdateWindow(() => this.restart());
   readonly #listeners = new Set<() => void>();
   #state: UpdateState = "idle";
-  /** Whether the person asked to look, so that what's found is told in a message box rather than a notification. */
+  /** The version being downloaded, or held to install, as people see it. */
+  #version = "";
+  /** Whether the person asked to look, or to restart, so that they're told what comes of it rather than only of a version that's ready. */
   #asked = false;
   /** The last version a test build told the person about, so it doesn't notify every four hours. */
   #announced: string | null = null;
@@ -53,20 +66,30 @@ export class AppUpdates {
       if (this.#answered()) void tell("Ember is up to date", `You have Ember ${shownVersion(app.getVersion())}, the latest version.`);
     });
     updater.on("update-available", ({ version }) => {
+      this.#version = shownVersion(version);
       this.#set("downloading");
-      if (this.#asked) void tell(`Ember ${shownVersion(version)} is downloading`, "Ember asks to restart once it's downloaded.");
+      this.#window.report({ step: "downloading", version: this.#version, received: 0, size: null });
+      if (this.#asked) this.#window.show();
+    });
+    updater.on("download-progress", ({ transferred, total }) => {
+      this.#window.report({ step: "downloading", version: this.#version, received: transferred, size: total });
     });
     updater.on("update-downloaded", ({ version }) => {
+      this.#version = shownVersion(version);
       this.#set("ready");
-      if (this.#answered()) void this.#askToRestart(version);
-      else this.#notifyReady(version);
+      this.#asked = false;
+      this.#window.report({ step: "ready", version: this.#version });
+      // The window doesn't come to the front to ask, as what the person's typing elsewhere could answer it.
+      if (!this.#window.isInFront) this.#notifyReady();
     });
     updater.on("error", (error) => {
-      const downloading = this.#state === "downloading";
       // Once a version's ready, it's only on a Mac that an error can come, from Squirrel, which takes the
       // version from electron-updater to install it: then there's none to install, so the app looks again.
+      const problem = PROBLEMS[this.#state];
       this.#set("idle");
-      if (this.#answered()) void tell(downloading ? "Ember couldn't download the new version" : "Ember couldn't check for updates", `Try again later. ${firstLineOf(error)}`, "warning");
+      const watched = this.#window.isOpen;
+      this.#window.close();
+      if (this.#answered() || watched) void tell(problem, `Try again later. ${firstLineOf(error)}`, "warning");
     });
   }
 
@@ -78,7 +101,7 @@ export class AppUpdates {
     }, FIRST_LOOK);
   }
 
-  /** The item in the app's menu: it looks for a new version by hand, or restarts the app to install the one downloaded. */
+  /** The item in the app's menu: it looks for a new version by hand, shows how far its download is, or restarts the app to install it. */
   menuItem(): MenuItemConstructorOptions {
     switch (this.#state) {
       case "idle":
@@ -86,7 +109,7 @@ export class AppUpdates {
       case "looking":
         return { label: "Checking for Updates…", enabled: false };
       case "downloading":
-        return { label: "Downloading Update…", enabled: false };
+        return { label: "Downloading Update…", click: () => this.#window.show() };
       case "ready":
         return { label: "Restart to Update", click: () => this.restart() };
     }
@@ -101,6 +124,9 @@ export class AppUpdates {
 
   /** Quits the app, installs the version downloaded, and opens the app again. */
   restart(): void {
+    this.#asked = true;
+    // On a Mac, the app may first wait some seconds for Squirrel to take the version from electron-updater.
+    this.#window.report({ step: "restarting", version: this.#version });
     this.#updater?.quitAndInstall();
   }
 
@@ -147,28 +173,16 @@ export class AppUpdates {
     }
   }
 
-  /** Whether the person asked to look, as they did until they're told what was found. */
+  /** Whether the person asked to look, or to restart, as they did until they're told what came of it. */
   #answered(): boolean {
     const asked = this.#asked;
     this.#asked = false;
     return asked;
   }
 
-  async #askToRestart(version: string): Promise<void> {
-    const { response } = await dialog.showMessageBox({
-      type: "info",
-      message: `Ember ${shownVersion(version)} is ready to install`,
-      detail: "Restart Ember to install it now, or it installs as Ember next quits.",
-      buttons: ["Restart Now", "Later"],
-      defaultId: 0,
-      cancelId: 1,
-    });
-    if (response === 0) this.restart();
-  }
-
-  #notifyReady(version: string): void {
+  #notifyReady(): void {
     if (!Notification.isSupported()) return;
-    this.#notification = new Notification({ title: `Ember ${shownVersion(version)} is ready to install`, body: "Click to restart Ember and install it, or it installs as Ember next quits." });
+    this.#notification = new Notification({ title: `Ember ${this.#version} is ready to install`, body: "Click to restart Ember and install it, or it installs as Ember next quits." });
     this.#notification.on("click", () => this.restart());
     this.#notification.show();
   }

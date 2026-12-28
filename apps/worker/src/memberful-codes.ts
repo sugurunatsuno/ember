@@ -32,9 +32,10 @@ import { workspace, type NewResetCode } from "./workspace";
 // theirs, as the link and code in Memberful's own sign-in email do, so no password is involved, and
 // Memberful is asked who has the address only once it's proven. Being proven, it also connects the
 // account of someone here who proved the address theirs too, by joining with a link emailed to it, whom
-// signing in on Memberful's page sends to sign in with their password. Anyone else here with the address,
-// and administrators, are sent to do that too, and their password connects the account
-// (memberful-match.ts). Asking checks Turnstile while Ember has a widget's keys, and neither answer, nor
+// signing in on Memberful's page sends to sign in with their password. While Memberful is members only,
+// it connects the account of anyone here with the address, administrators too, since codes are how
+// everyone signs in then. Otherwise anyone else here with the address, and administrators, are sent to
+// sign in with their password too, which connects the account (memberful-match.ts). Asking checks Turnstile while Ember has a widget's keys, and neither answer, nor
 // how soon it comes, says who's a member.
 
 /**
@@ -104,7 +105,7 @@ export async function askForMemberfulCode(request: Request, env: Env): Promise<R
  * before Memberful is asked who has the address, and one that doesn't work answers 422 on its field, the
  * same whoever has the address. Once it's right, it answers 403 with why signing in with Memberful
  * refuses them, as Memberful's page's sign-in would, on the password field for anyone else here with the
- * address already, whose password connects the account this browser then keeps (`memberfulMatchCookie`),
+ * address already, whom it can't sign in (`linkVerifiedEmail`), whose password connects the account this browser then keeps (`memberfulMatchCookie`),
  * 422 once nobody has the address, and 503 while Memberful can't be asked, which leaves the code working.
  */
 export async function signInWithMemberfulCode(request: Request, env: Env): Promise<Response> {

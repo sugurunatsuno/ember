@@ -41,10 +41,11 @@ import { deleteAccount, dropWorkspacePreloads, fetchBootstrap, forgetStoredSessi
 import { followAppearance } from "@/lib/appearance";
 import { moveTo, movesTo } from "@/lib/custom-domain";
 import { replaceInstallPromptsFor } from "@/lib/install-prompt";
-import { loadPage } from "@/lib/page";
+import { loadPage, reloadPage } from "@/lib/page";
 import { unsubscribeFromPush } from "@/lib/push";
 import { forgetReturnPath, rememberThisPage, takeReturnPath } from "@/lib/return-path";
 import { shownTheme, useTheme } from "@/lib/theme";
+import { isOutOfDate } from "@/lib/updates";
 
 const MAX_RETRY_MS = 15_000;
 /** Where the Set up Ember page is. */
@@ -158,10 +159,15 @@ export function App() {
     };
   }, []);
 
-  const signedIn = useCallback((user: Me) => {
-    if (location.pathname === SIGN_IN_PATH) navigate(takeReturnPath() ?? "/", { replace: true });
+  // Someone who signs in or joins goes on to `path`, or stays at this address for null. A page left open since
+  // before Ember was updated, as the sign-in page can be, starts there afresh, since the update took away the
+  // files the workspace has yet to load.
+  const enter = useCallback(async (user: Me, path: string | null) => {
+    if (await isOutOfDate()) return path === null ? reloadPage() : loadPage(path);
+    if (path !== null) navigate(path, { replace: true });
     setMe(user);
   }, []);
+  const signedIn = useCallback((user: Me) => void enter(user, location.pathname === SIGN_IN_PATH ? (takeReturnPath() ?? "/") : null), [enter]);
   // The session ended, or another tab signed this browser in as someone else. Signing in again starts
   // afresh, and comes back to this page.
   const sessionChanged = useCallback((user: Me | null) => {
@@ -207,15 +213,9 @@ export function App() {
     );
   }, []);
   // Someone who joins goes home, signed in.
-  const joined = useCallback((user: Me) => {
-    navigate("/", { replace: true });
-    setMe(user);
-  }, []);
+  const joined = useCallback((user: Me) => void enter(user, "/"), [enter]);
   // Someone welcomed goes on to the page they signed in from, as its address says.
-  const welcomed = useCallback((user: Me) => {
-    navigate(pageAfterWelcome(location.search, location.origin), { replace: true });
-    setMe(user);
-  }, []);
+  const welcomed = useCallback((user: Me) => void enter(user, pageAfterWelcome(location.search, location.origin)), [enter]);
   const setUp = useCallback(({ user }: NewWorkspace) => {
     setMe(user);
     setWorkspace((workspace) => workspace && { ...workspace, setup: "complete" });

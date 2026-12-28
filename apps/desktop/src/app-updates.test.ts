@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Updater } from "./app-updates.ts";
+import type { UpdateStatus } from "./update-bridge.ts";
 
 /** Electron's app, message boxes and notifications, as far as updates go. */
 const electron = await vi.hoisted(async () => {
@@ -48,6 +49,31 @@ vi.mock("electron", () => ({
   },
 }));
 
+/** The window that shows a download, as the app's updates know it. The person can close it, or have another in front. */
+const updateWindow = vi.hoisted(() => ({
+  isOpen: false,
+  isInFront: false,
+  /** What it was told, in order. */
+  told: [] as UpdateStatus[],
+  /** Clicks Restart Now in it. */
+  restart: () => {},
+  show() {
+    this.isOpen = this.isInFront = true;
+  },
+  close() {
+    this.isOpen = this.isInFront = false;
+  },
+  report(status: UpdateStatus) {
+    this.told.push(status);
+  },
+}));
+
+vi.mock("./update-window.ts", () => ({
+  UpdateWindow: function (restart: () => void) {
+    return Object.assign(updateWindow, { restart });
+  },
+}));
+
 const { AppUpdates, updateMode } = await import("./app-updates.ts");
 
 /** electron-updater's updater, which says what it finds as it's told to here. */
@@ -68,6 +94,8 @@ beforeEach(() => {
   electron.boxes.length = 0;
   electron.picked = 0;
   electron.openExternal.mockClear();
+  updateWindow.close();
+  updateWindow.told.length = 0;
   updater = fakeUpdater();
   updates = new AppUpdates(updater as unknown as Updater);
 });
@@ -80,6 +108,9 @@ afterEach(() => {
 
 /** What the item in the app's menu says, and whether it can be clicked. */
 const item = () => ({ label: updates.menuItem().label, enabled: updates.menuItem().enabled ?? true });
+
+/** Clicks the item in the app's menu. */
+const clickItem = () => updates.menuItem().click?.({} as never, undefined, {} as never);
 
 /** Lets what the app does once an answer comes, such as a message box's, happen. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -121,18 +152,19 @@ describe("AppUpdates", () => {
     updater.emit("checking-for-update");
     expect(item()).toEqual({ label: "Checking for Updates…", enabled: false });
     updater.emit("update-available", VERSION);
-    expect(item()).toEqual({ label: "Downloading Update…", enabled: false });
+    expect(item()).toEqual({ label: "Downloading Update…", enabled: true });
     updater.emit("update-downloaded", VERSION);
     expect(item()).toEqual({ label: "Restart to Update", enabled: true });
     expect(electron.notifications.map(({ options, shown }) => ({ title: options.title, shown }))).toEqual([{ title: "Ember 0.3.0 beta is ready to install", shown: true }]);
     expect(electron.boxes).toEqual([]);
+    expect(updateWindow.isOpen).toBe(false);
   });
 
   it("restarts to install, from the notification or the menu", () => {
     updater.emit("update-downloaded", VERSION);
     electron.notifications[0]!.emit("click");
     expect(updater.quitAndInstall).toHaveBeenCalledTimes(1);
-    updates.menuItem().click?.({} as never, undefined, {} as never);
+    clickItem();
     expect(updater.quitAndInstall).toHaveBeenCalledTimes(2);
   });
 
@@ -146,7 +178,7 @@ describe("AppUpdates", () => {
   });
 
   it("tells the person they're up to date when they look by hand", () => {
-    updates.menuItem().click?.({} as never, undefined, {} as never);
+    clickItem();
     expect(updater.checkForUpdates).toHaveBeenCalledTimes(1);
     updater.emit("checking-for-update");
     updater.emit("update-not-available", { version: "0.2.0" });
@@ -156,31 +188,56 @@ describe("AppUpdates", () => {
     expect(electron.boxes).toHaveLength(1);
   });
 
-  it("tells the person what it's downloading when they look by hand, then asks to restart instead of notifying", async () => {
+  it("shows how far the download is in its window when the person looks by hand, then asks to restart there instead of notifying", () => {
     updates.lookByHand();
     updater.emit("checking-for-update");
+    expect(updateWindow.isOpen).toBe(false);
     updater.emit("update-available", VERSION);
+    expect(updateWindow.isOpen).toBe(true);
+    updater.emit("download-progress", { transferred: 40, total: 100 });
+    updater.emit("download-progress", { transferred: 100, total: 100 });
     updater.emit("update-downloaded", VERSION);
-    await settle();
-    expect(electron.boxes).toMatchObject([
-      { message: "Ember 0.3.0 beta is downloading", buttons: ["OK"] },
-      { message: "Ember 0.3.0 beta is ready to install", buttons: ["Restart Now", "Later"] },
+    expect(updateWindow.told).toEqual([
+      { step: "downloading", version: "0.3.0 beta", received: 0, size: null },
+      { step: "downloading", version: "0.3.0 beta", received: 40, size: 100 },
+      { step: "downloading", version: "0.3.0 beta", received: 100, size: 100 },
+      { step: "ready", version: "0.3.0 beta" },
     ]);
     expect(electron.notifications).toEqual([]);
+    expect(electron.boxes).toEqual([]);
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    updateWindow.restart();
     expect(updater.quitAndInstall).toHaveBeenCalledTimes(1);
+    expect(updateWindow.told.at(-1)).toEqual({ step: "restarting", version: "0.3.0 beta" });
   });
 
-  it("leaves the version to install as the app quits when the person says later", async () => {
-    electron.picked = 1;
+  it("shows a download the app started itself only once the person picks it in the menu", () => {
+    updater.emit("checking-for-update");
+    updater.emit("update-available", VERSION);
+    updater.emit("download-progress", { transferred: 40, total: 100 });
+    expect(updateWindow.isOpen).toBe(false);
+    clickItem();
+    expect(updateWindow.isOpen).toBe(true);
+    expect(updateWindow.told.at(-1)).toMatchObject({ received: 40, size: 100 });
+  });
+
+  it("notifies once the version's ready while its window is closed, or behind another, and leaves it so", () => {
     updates.lookByHand();
     updater.emit("update-available", VERSION);
+    updateWindow.close();
+    updater.emit("download-progress", { transferred: 40, total: 100 });
     updater.emit("update-downloaded", VERSION);
-    await settle();
-    expect(updater.quitAndInstall).not.toHaveBeenCalled();
-    expect(item().label).toBe("Restart to Update");
+    expect(electron.notifications).toHaveLength(1);
+    expect(updateWindow.isOpen).toBe(false);
+
+    updateWindow.show();
+    updateWindow.isInFront = false;
+    updater.emit("update-downloaded", VERSION);
+    expect(electron.notifications).toHaveLength(2);
+    expect(updateWindow.isInFront).toBe(false);
   });
 
-  it("says what went wrong when the person looked by hand, with the first line of the error", () => {
+  it("says what went wrong when the person looked by hand, with the first line of the error, closing the window", () => {
     updates.lookByHand();
     updater.emit("checking-for-update");
     updater.emit("error", new Error("net::ERR_INTERNET_DISCONNECTED\nheaders: …"));
@@ -191,6 +248,35 @@ describe("AppUpdates", () => {
     updater.emit("update-available", VERSION);
     updater.emit("error", new Error("sha512 checksum mismatch"));
     expect(electron.boxes.at(-1)).toMatchObject({ message: "Ember couldn't download the new version", detail: "Try again later. sha512 checksum mismatch" });
+    expect(updateWindow.isOpen).toBe(false);
+  });
+
+  it("says once what went wrong with a version it was to install, though an error of Squirrel's can come twice on a Mac", () => {
+    updates.lookByHand();
+    updater.emit("update-available", VERSION);
+    updater.emit("update-downloaded", VERSION);
+    updateWindow.restart();
+    const error = new Error("Could not get code signature for running application");
+    updater.emit("error", error);
+    updater.emit("error", error);
+    expect(electron.boxes).toMatchObject([{ type: "warning", message: "Ember couldn't install the new version" }]);
+    expect(updateWindow.isOpen).toBe(false);
+  });
+
+  it("says that a version couldn't be installed to someone who asked to restart, though its window's closed", () => {
+    updater.emit("update-available", VERSION);
+    updater.emit("update-downloaded", VERSION);
+    clickItem();
+    expect(updateWindow.isOpen).toBe(false);
+    updater.emit("error", new Error("Could not get code signature for running application"));
+    expect(electron.boxes).toMatchObject([{ message: "Ember couldn't install the new version" }]);
+  });
+
+  it("says what went wrong with a download it started itself to someone watching it", () => {
+    updater.emit("update-available", VERSION);
+    clickItem();
+    updater.emit("error", new Error("offline"));
+    expect(electron.boxes).toMatchObject([{ message: "Ember couldn't download the new version" }]);
   });
 
   it("says nothing of an error from a look it took itself", () => {
